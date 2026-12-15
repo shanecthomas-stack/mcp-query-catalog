@@ -1,0 +1,119 @@
+# Demo catalog for the synthetic ad-campaign database (see demo.py).
+# Every query here runs unchanged on SQLite and Postgres.
+
+settings:
+  server_name: ad-campaigns-demo
+  max_rows: 200          # hard cap for every query
+  timeout_seconds: 10
+  instructions: >
+    Read-only access to a small-business advertising dataset: advertisers, their campaigns
+    (display, search, social, video) and daily stats (impressions, clicks, conversions, spend).
+    Data runs from Aug 3 to Nov 30, 2026. Use find_advertisers to look up IDs by name.
+
+queries:
+  find_advertisers:
+    description: Search advertisers by name, industry or region. Returns IDs for use in other queries.
+    params:
+      - name: search
+        description: Part of the advertiser name, industry or region (case-insensitive)
+    sql: |
+      SELECT advertiser_id, name, industry, region
+      FROM advertisers
+      WHERE LOWER(name) LIKE '%' || LOWER(CAST(:search AS TEXT)) || '%'
+         OR LOWER(industry) LIKE '%' || LOWER(CAST(:search AS TEXT)) || '%'
+         OR LOWER(region) LIKE '%' || LOWER(CAST(:search AS TEXT)) || '%'
+      ORDER BY name
+
+  campaign_performance:
+    description: >
+      Performance totals per campaign for a date range, best spenders first.
+      Optionally filter to one channel or one advertiser.
+    params:
+      - {name: start_date, type: date, description: First day to include}
+      - {name: end_date, type: date, description: Last day to include}
+      - name: channel
+        required: false
+        enum: [display, search, social, video]
+        description: Only this channel
+      - {name: advertiser_id, type: integer, required: false, description: Only this advertiser}
+    date_range: [start_date, end_date, 366]
+    sql: |
+      SELECT c.campaign_id, c.name AS campaign, a.name AS advertiser, c.channel, c.status,
+             SUM(s.impressions) AS impressions,
+             SUM(s.clicks) AS clicks,
+             SUM(s.conversions) AS conversions,
+             ROUND(CAST(SUM(s.spend) AS NUMERIC), 2) AS spend,
+             ROUND(CAST(SUM(s.clicks) * 100.0 / NULLIF(SUM(s.impressions), 0) AS NUMERIC), 3) AS ctr_pct,
+             ROUND(CAST(SUM(s.spend) / NULLIF(SUM(s.conversions), 0) AS NUMERIC), 2) AS cost_per_conversion
+      FROM daily_stats s
+      JOIN campaigns c ON c.campaign_id = s.campaign_id
+      JOIN advertisers a ON a.advertiser_id = c.advertiser_id
+      WHERE s.day BETWEEN :start_date AND :end_date
+        AND (CAST(:channel AS TEXT) IS NULL OR c.channel = :channel)
+        AND (CAST(:advertiser_id AS INTEGER) IS NULL OR a.advertiser_id = :advertiser_id)
+      GROUP BY c.campaign_id, c.name, a.name, c.channel, c.status
+      ORDER BY spend DESC
+
+  daily_trend:
+    description: Day-by-day stats for one campaign. Limited to 92 days per call.
+    params:
+      - {name: campaign_id, type: integer, description: Campaign ID}
+      - {name: start_date, type: date, description: First day}
+      - {name: end_date, type: date, description: Last day}
+    date_range: [start_date, end_date, 92]
+    sql: |
+      SELECT day, impressions, clicks, conversions, spend,
+             ROUND(CAST(clicks * 100.0 / NULLIF(impressions, 0) AS NUMERIC), 3) AS ctr_pct
+      FROM daily_stats
+      WHERE campaign_id = :campaign_id
+        AND day BETWEEN :start_date AND :end_date
+      ORDER BY day
+
+  channel_summary:
+    description: Totals by channel for a date range, to compare display, search, social and video.
+    params:
+      - {name: start_date, type: date, description: First day}
+      - {name: end_date, type: date, description: Last day}
+    date_range: [start_date, end_date, 366]
+    sql: |
+      SELECT c.channel,
+             COUNT(DISTINCT c.campaign_id) AS campaigns,
+             SUM(s.impressions) AS impressions,
+             SUM(s.clicks) AS clicks,
+             SUM(s.conversions) AS conversions,
+             ROUND(CAST(SUM(s.spend) AS NUMERIC), 2) AS spend,
+             ROUND(CAST(SUM(s.clicks) * 100.0 / NULLIF(SUM(s.impressions), 0) AS NUMERIC), 3) AS ctr_pct
+      FROM daily_stats s
+      JOIN campaigns c ON c.campaign_id = s.campaign_id
+      WHERE s.day BETWEEN :start_date AND :end_date
+      GROUP BY c.channel
+      ORDER BY spend DESC
+
+  ctr_outliers:
+    description: >
+      Campaign-days whose click-through rate is far above that campaign's own average,
+      a common sign of click fraud or a tracking problem.
+    params:
+      - {name: start_date, type: date, description: First day}
+      - {name: end_date, type: date, description: Last day}
+      - {name: min_ratio, type: number, default: 5, min: 1.5, max: 100, description: How many times the campaign's average CTR counts as an outlier}
+      - {name: min_impressions, type: integer, default: 100, min: 1, description: Ignore days with fewer impressions}
+    date_range: [start_date, end_date, 92]
+    sql: |
+      WITH baseline AS (
+        SELECT campaign_id, SUM(clicks) * 1.0 / NULLIF(SUM(impressions), 0) AS avg_ctr
+        FROM daily_stats
+        GROUP BY campaign_id
+      )
+      SELECT s.campaign_id, c.name AS campaign, s.day, s.impressions, s.clicks, s.conversions,
+             ROUND(CAST(s.clicks * 100.0 / s.impressions AS NUMERIC), 3) AS ctr_pct,
+             ROUND(CAST(b.avg_ctr * 100 AS NUMERIC), 3) AS campaign_avg_ctr_pct,
+             ROUND(CAST((s.clicks * 1.0 / s.impressions) / b.avg_ctr AS NUMERIC), 1) AS times_average
+      FROM daily_stats s
+      JOIN baseline b ON b.campaign_id = s.campaign_id
+      JOIN campaigns c ON c.campaign_id = s.campaign_id
+      WHERE s.day BETWEEN :start_date AND :end_date
+        AND s.impressions >= :min_impressions
+        AND b.avg_ctr > 0
+        AND (s.clicks * 1.0 / s.impressions) >= b.avg_ctr * :min_ratio
+      ORDER BY times_average DESC

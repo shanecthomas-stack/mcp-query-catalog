@@ -1,0 +1,11 @@
+# Local Postgres for trying the server against a real database.
+#   docker compose up -d
+#   python -m query_catalog_mcp.demo --postgres postgresql://postgres:demo@localhost:55432/demo
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: demo
+    ports:
+      - "55432:5432"
