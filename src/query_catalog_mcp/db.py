@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .catalog import PLACEHOLDER_RE
+from .catalog import to_pyformat
 
 
 class QueryTimeout(RuntimeError):
@@ -78,19 +78,18 @@ class Database:
         try:
             import psycopg
         except ImportError:  # pragma: no cover
-            raise RuntimeError("Postgres support needs: pip install 'mcp-query-catalog[postgres]'") from None
+            raise RuntimeError("Postgres support needs: pip install 'psycopg[binary]'") from None
 
-        # psycopg uses %(name)s placeholders, so escape literal % and convert :name.
-        pg_sql = PLACEHOLDER_RE.sub(r"%(\1)s", sql.replace("%", "%%"))
         with psycopg.connect(self.url, autocommit=False) as conn:
             conn.read_only = True
-            with conn.cursor() as cur:
-                cur.execute("SELECT set_config('statement_timeout', %s, true)", (str(int(timeout_seconds * 1000)),))
-                try:
-                    cur.execute(pg_sql, params)
-                except psycopg.errors.QueryCanceled:
-                    raise QueryTimeout(f"query exceeded {timeout_seconds}s") from None
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(int(timeout_seconds * 1000)),))
+            # A named (server-side) cursor: only the rows we keep are sent, however large the full result is.
+            cur = conn.cursor(name="query_catalog")
+            try:
+                cur.execute(to_pyformat(sql), params)
                 columns = [d.name for d in cur.description or []]
                 rows = cur.fetchmany(max_rows + 1)
+            except psycopg.errors.QueryCanceled:
+                raise QueryTimeout(f"query exceeded {timeout_seconds}s") from None
             conn.rollback()
         return columns, rows[:max_rows], len(rows) > max_rows

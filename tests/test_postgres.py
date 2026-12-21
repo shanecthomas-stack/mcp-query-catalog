@@ -10,6 +10,7 @@ import os
 import pytest
 
 from query_catalog_mcp import Database, execute, load_catalog
+from query_catalog_mcp.db import QueryTimeout
 from query_catalog_mcp.demo import build_sqlite, demo_paths, seed
 
 URL = os.environ.get("TEST_DATABASE_URL")
@@ -33,6 +34,7 @@ def dbs(tmp_path_factory):
     with psycopg.connect(URL) as conn:
         conn.execute("DROP TABLE IF EXISTS daily_stats, campaigns, advertisers")
         seed(conn, "%s")
+        conn.execute("CREATE SEQUENCE IF NOT EXISTS read_only_check")
     sqlite_path = build_sqlite(tmp_path_factory.mktemp("pg") / "demo.db")
     return Database(URL), Database(f"sqlite:///{sqlite_path.as_posix()}")
 
@@ -57,5 +59,28 @@ def test_postgres_connection_is_read_only(dbs):
     import psycopg
 
     pg, _ = dbs
-    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+    # A plain write isn't valid in a server-side cursor; a function that writes is stopped by the read-only transaction.
+    with pytest.raises(psycopg.errors.SyntaxError):
         pg.run("DELETE FROM advertisers", {}, 10, 5)
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        pg.run("SELECT nextval('read_only_check')", {}, 10, 5)
+
+
+def test_postgres_row_cap_does_not_run_the_whole_query(dbs):
+    # Producing every row would take far longer than the timeout; the server-side cursor stops after the cap.
+    pg, _ = dbs
+    sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n"
+    r = pg.run(sql, {}, 10, 5)
+    assert r["row_count"] == 10 and r["truncated"]
+
+
+def test_postgres_timeout(dbs):
+    pg, _ = dbs
+    with pytest.raises(QueryTimeout):
+        pg.run("SELECT pg_sleep(5)", {}, 10, 0.3)
+
+
+def test_postgres_percent_and_colon_in_strings(dbs):
+    pg, _ = dbs
+    r = pg.run("SELECT '5% :x' AS s, CAST(:x AS TEXT) AS x", {"x": "ok"}, 10, 5)
+    assert r["rows"] == [{"s": "5% :x", "x": "ok"}]

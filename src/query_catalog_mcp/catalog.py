@@ -24,13 +24,44 @@ class ParamError(ValueError):
     """A caller supplied a bad parameter value."""
 
 
-def _strip_sql_comments(sql: str) -> str:
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    return re.sub(r"--[^\n]*", " ", sql)
+# The parts of a statement that are not code. Matched left to right, so a '--' inside a string is not a comment.
+_NON_CODE_RE = re.compile(
+    r"""
+      (?P<string> \b[eE]'(?:[^'\\]|\\.|'')*' | '(?:[^']|'')*' | \$(?P<tag>\w*)\$.*?\$(?P=tag)\$ )
+    | (?P<ident> "(?:[^"]|"")*" )
+    | (?P<comment> --[^\n]* | /\*.*?\*/ )
+    """,
+    re.S | re.X,
+)
+
+
+def _code_only(sql: str) -> str:
+    """The SQL with comments removed and string contents blanked."""
+
+    def blank(m: re.Match[str]) -> str:
+        if m["comment"]:
+            return " "
+        return "''" if m["string"] else m[0]
+
+    return _NON_CODE_RE.sub(blank, sql)
+
+
+def _without_identifiers(code: str) -> str:
+    return re.sub(r'"(?:[^"]|"")*"', '""', code)
 
 
 def placeholders(sql: str) -> set[str]:
-    return set(PLACEHOLDER_RE.findall(_strip_sql_comments(sql)))
+    return set(PLACEHOLDER_RE.findall(_without_identifiers(_code_only(sql))))
+
+
+def to_pyformat(sql: str) -> str:
+    """Convert :name placeholders to psycopg's %(name)s, leaving strings, identifiers and comments alone."""
+    sql = sql.replace("%", "%%")
+    out, pos = [], 0
+    for m in _NON_CODE_RE.finditer(sql):
+        out += [PLACEHOLDER_RE.sub(r"%(\1)s", sql[pos : m.start()]), m[0]]
+        pos = m.end()
+    return "".join(out) + PLACEHOLDER_RE.sub(r"%(\1)s", sql[pos:])
 
 
 @dataclass
@@ -137,14 +168,28 @@ class Catalog:
             raise ParamError(f"no query named '{name}'. Available: {sorted(self.queries)}") from None
 
 
+# Functions that reach outside the query (server files, other sessions, other databases) or hold a connection
+# open. A read-only transaction does not stop these. This catches mistakes; database permissions are the real limit.
+_BLOCKED_FUNCTIONS_RE = re.compile(
+    r"""(?ix)\b(
+        pg_read_\w+ | pg_ls_\w+ | pg_stat_file | pg_sleep\w* | pg_terminate_backend | pg_cancel_backend
+      | lo_import | lo_export | dblink\w* | set_config | load_extension
+    )"?\s*\("""
+)
+
+
 def _check_sql(name: str, sql: str) -> None:
-    body = _strip_sql_comments(sql).strip().rstrip(";").strip()
+    code = _code_only(sql)
+    blocked = _BLOCKED_FUNCTIONS_RE.search(code)
+    if blocked:
+        raise CatalogError(f"query '{name}': function '{blocked[1]}' is not allowed")
+    body = _without_identifiers(code).strip().rstrip(";").strip()
     if not re.match(r"(?is)^(select|with)\b", body):
         raise CatalogError(f"query '{name}': only SELECT (or WITH ... SELECT) queries are allowed")
     if ";" in body:
         raise CatalogError(f"query '{name}': only one statement is allowed")
-    # A WITH clause can still hide a data-modifying statement in Postgres.
-    if re.search(r"(?is)\b(insert|update|delete|merge|truncate|drop|alter|create|grant|copy)\b", body):
+    # A WITH clause can still hide a data-modifying statement in Postgres, and SELECT ... INTO creates a table.
+    if re.search(r"(?is)\b(insert|into|update|delete|merge|truncate|drop|alter|create|grant|copy)\b", body):
         raise CatalogError(f"query '{name}': contains a data-modifying keyword")
 
 

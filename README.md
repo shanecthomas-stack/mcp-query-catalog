@@ -101,7 +101,11 @@ If the client can't find the command, use the full path to `mcp-query-catalog` i
 }
 ```
 
-Supported databases: **PostgreSQL** (`pip install "mcp-query-catalog[postgres]"`) and **SQLite** (`sqlite:///path/to/file.db`).
+Supported databases: **SQLite** (`sqlite:///path/to/file.db`) and **PostgreSQL**, which needs an extra driver:
+
+```bash
+pip install "mcp-query-catalog[postgres] @ git+https://github.com/shanecthomas-stack/mcp-query-catalog"
+```
 
 ### Catalog reference
 
@@ -142,10 +146,10 @@ Tips:
 
 | Layer | What it does |
 |---|---|
-| Catalog validation | Only single `SELECT`/`WITH` statements. Data-modifying keywords are rejected. Every placeholder must be declared and every declared param used. |
+| Catalog validation | Only single `SELECT`/`WITH` statements. Data-modifying keywords, `SELECT ... INTO` and functions that reach server files or other sessions (such as `pg_read_file`) are rejected. Every placeholder must be declared and every declared param used. |
 | Parameters | Typed, range-checked and enum-checked. Unknown parameters are rejected. Values are always bound by the driver, never formatted into SQL. |
 | Connection | SQLite opens the file read-only with `query_only`. Postgres runs every query in a read-only transaction that is rolled back. |
-| Limits | Row cap (with a `truncated` flag the model can see), per-query timeout, optional date-range caps. |
+| Limits | Row cap (with a `truncated` flag the model can see; rows past the cap are never fetched), per-query timeout, optional date-range caps. |
 | Errors | Parameter mistakes go back to the model so it can correct itself. Database errors return a generic message, and the details stay in the server log. |
 | MCP hints | Every tool is marked `readOnlyHint`, so clients can run them without write-level confirmations. |
 

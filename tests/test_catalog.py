@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import textwrap
 
@@ -6,6 +7,7 @@ import pytest
 from mcp import Client
 
 from query_catalog_mcp import CatalogError, Database, ParamError, build_server, execute, load_catalog
+from query_catalog_mcp.catalog import to_pyformat
 from query_catalog_mcp.demo import build_sqlite, demo_paths
 
 
@@ -31,12 +33,37 @@ def write_catalog(tmp_path, body: str):
         ("DELETE FROM advertisers", "only SELECT"),
         ("SELECT 1; DROP TABLE advertisers", "one statement"),
         ("WITH x AS (DELETE FROM advertisers RETURNING *) SELECT * FROM x", "data-modifying"),
+        ("SELECT * INTO copy_of_t FROM t", "data-modifying"),
+        ("SELECT '--'; DROP TABLE advertisers", "one statement"),
+        ("SELECT pg_read_file('/etc/passwd')", "pg_read_file"),
+        ('SELECT "pg_read_file"(\'/etc/passwd\')', "pg_read_file"),
+        ("SELECT pg_sleep(60)", "pg_sleep"),
     ],
 )
 def test_rejects_unsafe_sql(tmp_path, sql, message):
-    path = write_catalog(tmp_path, f"queries:\n  q:\n    description: d\n    sql: \"{sql}\"\n")
+    path = write_catalog(tmp_path, f"queries:\n  q:\n    description: d\n    sql: {json.dumps(sql)}\n")
     with pytest.raises(CatalogError, match=message):
         load_catalog(path)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 'please update; or delete' AS x",
+        "SELECT 'it''s :not_a_param' AS x",
+        'SELECT "update" FROM t',
+        "SELECT 1 -- drop this later; :not_a_param",
+        "SELECT replace(name, 'a', 'b') FROM t;",
+    ],
+)
+def test_text_and_comments_are_not_code(tmp_path, sql):
+    path = write_catalog(tmp_path, f"queries:\n  q:\n    description: d\n    sql: {json.dumps(sql)}\n")
+    assert load_catalog(path).queries["q"].params == []
+
+
+def test_pyformat_conversion_skips_strings_and_casts():
+    sql = "SELECT ':a 5%', :a::date FROM t WHERE x LIKE '%' || :b -- :c"
+    assert to_pyformat(sql) == "SELECT ':a 5%%', %(a)s::date FROM t WHERE x LIKE '%%' || %(b)s -- :c"
 
 
 def test_rejects_undeclared_and_unused_params(tmp_path):
